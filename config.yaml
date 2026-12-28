@@ -1,0 +1,115 @@
+# config.yaml - the only place for paths and numbers.
+# Every value marked ASSUMPTION is a modelling choice you should be able to defend or change.
+
+paths:
+  database: build/pristina.duckdb
+  build: build
+
+sources:
+  osm_pbf: data/raw/kosovo-261121.osm.pbf
+  places: data/raw/places.parquet
+  municipality: data/raw/pristina_municipality.parquet
+  dem: data/raw/Copernicus_DSM_COG_10_N42_00_E021_00_DEM.tif
+  census_pdf: data/raw/5f6ee57f-f5e1-4cac-86d4-6e68447a0f91.pdf
+  census_csv: data/raw/tab_4_13_pristina.csv      # optional, columns: period,dwellings
+  # written by the extract step:
+  roads: data/raw/roads.parquet
+  buildings: data/raw/buildings.parquet
+  osm_pois: data/raw/osm_pois.parquet
+
+source_notes:                      # recorded in ref.manifest
+  overture_release: unknown        # fill in; the CLI did not record it
+  osm_extract_date: "2026-11-21"
+  municipality_id: 312e4806-eedc-47f5-8fd8-ccd0c6bce66c
+
+study_area:
+  crs_metric: EPSG:32634           # UTM 34N, metres
+  graph_buffer_m: 500              # keep roads and destinations this far outside the boundary
+
+h3:
+  resolution: 9                    # ASSUMPTION: 9 (~175 m edge). Test 10 in experiments.
+  parent_drop: 3                   # spatial CV groups = parent cell this many levels coarser
+  min_buildings: 5                 # a hexagon needs this many buildings to be scored
+
+buildings:
+  min_footprint_m2: 15
+  max_footprint_m2: 5000
+  default_levels: 2                # ASSUMPTION: used when building:levels is missing
+  max_levels: 40
+  non_residential: [garage, garages, shed, roof, service, industrial, warehouse, hangar,
+                    greenhouse, barn, cowshed, farm_auxiliary, kiosk, hut, cabin, carport,
+                    construction, retail, commercial, office, school, kindergarten, hospital]
+
+places:
+  min_confidence: 0.5              # Overture records below this are dropped
+  # Keywords are matched against taxonomy primary + hierarchy + basic_category (lowercase).
+  # Tune these after reading the diagnostics printed by the staging step.
+  groups:
+    school:
+      keywords: [school, kindergarten, preschool, nursery]
+      exclude: [driving_school, school_supplies, medical_school, law_school, business_school, dance_school, language_school, music_school, flight_school, cooking_school, art_school, sailing_school]
+    shop:
+      keywords: [supermarket, grocery, convenience_store, shopping, department_store, market, bakery, pharmacy]
+      exclude: []
+    transit:
+      keywords: [bus_station, bus_stop, public_transportation, train_station, transit]
+      exclude: []
+
+terrain:
+  dem_smooth_cells: 3              # ASSUMPTION: mean filter reduces roof and tree spikes in the surface model
+  profile_half_window_m: 25        # ASSUMPTION: smooth elevation along each street over +/- this distance
+  grade_cap: 0.25                  # ASSUMPTION: |grade| above this is treated as a DEM artefact
+  min_edge_m: 1.0
+
+travel:
+  snap_max_m: 300                  # a hexagon centre or destination farther than this from a street is unreachable
+  access_speed_kmh: 5              # straight-line leg between a point and the street network
+  walk:
+    exclude: [motorway, motorway_link, proposed, construction, raceway, bus_guideway, abandoned, elevator, corridor]
+    steps_factor: 0.5              # ASSUMPTION: stairs halve walking speed
+  bike:                            # ASSUMPTION: simple grade model, not a standard function
+    flat_kmh: 15
+    uphill_k: 12                   # speed = flat / (1 + k * grade) uphill
+    downhill_gain: 6               # speed = flat * (1 + gain * |grade|) downhill
+    min_kmh: 4
+    max_kmh: 25
+    exclude: [motorway, motorway_link, proposed, construction, raceway, bus_guideway, abandoned, elevator, corridor, trunk, steps, footway, pedestrian]
+
+scoring:
+  primary_mode: walk               # walk or bike: used for typology and ranking
+  group_weights: {school: 0.4, shop: 0.3, transit: 0.3}     # ASSUMPTION
+  walk: {good_min: 5, max_min: 20}                          # full score at <= good_min, zero at >= max_min
+  bike: {good_min: 3, max_min: 15}
+  typology:                        # ASSUMPTION: first matching rule wins, in this order
+    good_score: {walk: 65, bike: 65}   # score at or above this, with school ok -> no_action
+    school_far_min: {walk: 15, bike: 20}   # school farther than this (minutes) -> school_route_upgrade
+    low_intersections_per_km2: 40  # below this -> infill_connect
+    steep_p90_grade: 0.06          # above this -> retrofit_active_travel
+    old_stock: 0.5                 # above this -> retrofit_active_travel
+  priority:
+    era_weight: 0.1                # ASSUMPTION: era proxy counts lightly
+  top_n: 20
+
+era:                               # PROXY: no per-building age exists in OSM for Kosovo
+  census_old_share: null           # share of dwellings built before your chosen cutoff, from Tab 4.13
+  census_old_periods: []           # alternatively list the period labels in census_csv that count as old
+  census_weight: 0.3               # weight of the census share in the proxy (0 if unknown)
+  small_footprint_m2: 120
+  large_footprint_m2: 300
+  type_scores: {apartments: 1.0, residential: 0.5, house: 0.5, yes: 0.5, detached: 0.3, terrace: 0.7}
+  default_type_score: 0.4
+  weights: {size: 0.5, type: 0.3, levels: 0.2}
+
+modeling:
+  enabled: true
+  features: [elev_m, p90_grade, mean_grade, intersections_per_km2, road_km_per_km2, coverage_ratio, mean_levels]
+  include_era: true
+  n_splits: 5
+  residual_sigma: 1.0              # flag hexes this many std below the prediction
+
+experiments:                       # each re-runs staging to scoring into build/exp/<name>
+  - {name: res10, overrides: {h3: {resolution: 10}}}
+  - {name: no_era, overrides: {scoring: {priority: {era_weight: 0}}, era: {census_weight: 0}}}
+  - {name: bike, overrides: {scoring: {primary_mode: bike}}}
+  - {name: min10, overrides: {h3: {min_buildings: 10}}}
+experiment_match_m: 400            # a top-N hexagon is 'matched' if a baseline one lies within this distance
