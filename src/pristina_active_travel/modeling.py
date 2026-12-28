@@ -3,7 +3,6 @@ worse than its structure predicts? Compares random CV with spatial CV (GroupKFol
 
 The model predicts walk_score from terrain and layout only (no travel-time features), so it is not just
 re-learning the score formula. Residuals flag blocks that are worse than their features explain."""
-import numpy as np
 import pandas as pd
 
 from .db import write_df
@@ -54,8 +53,8 @@ def run(cfg, con):
     write_df(con, "res", "model_scores", scores)
 
     pred = cross_val_predict(models["gradient_boosting"], X, y, cv=cvs["spatial"][0], groups=groups)
-    resid = y.to_numpy() - pred
-    sd = float(np.std(resid)) or 1.0
+    resid = y.reset_index(drop=True) - pd.Series(pred)
+    sd = float(resid.std(ddof=0)) or 1.0
     out = pd.DataFrame({"hex_id": df["hex_id"], "predicted_walk_score": pred, "residual": resid,
                         "worse_than_expected": resid < -float(m["residual_sigma"]) * sd})
     write_df(con, "res", "residuals", out)

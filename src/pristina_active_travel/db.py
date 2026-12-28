@@ -55,3 +55,11 @@ def log_step(con, stage, item, rows_in, rows_out, reason):
 
 def reset_log(con):
     con.execute("DROP TABLE IF EXISTS ref.reconciliation")
+    con.execute("DROP TABLE IF EXISTS ref.step_timings")
+
+
+def log_timing(con, step, seconds):
+    """Record how long a pipeline step took (evidence for the performance section)."""
+    con.execute("CREATE TABLE IF NOT EXISTS ref.step_timings (step VARCHAR, seconds DOUBLE)")
+    con.execute("DELETE FROM ref.step_timings WHERE step = ?", [step])
+    con.execute("INSERT INTO ref.step_timings VALUES (?, ?)", [step, round(float(seconds), 2)])

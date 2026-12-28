@@ -1,6 +1,7 @@
 """Re-run staging -> scoring with changed settings (config.yaml `experiments`) and compare the top-N lists.
 Each experiment writes to build/exp/<name>/. Result: build/tables/experiments.csv."""
-import numpy as np
+import math
+
 import pandas as pd
 
 from . import features, scoring, staging
@@ -8,15 +9,21 @@ from .config import deep_update, rpath
 from .db import connect, reset_log
 
 
+def _haversine_m(lat1, lon1, lat2, lon2):
+    """Great-circle distance in metres between two lon/lat points."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    a = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lon2 - lon1) / 2) ** 2
+    return 2 * 6371000 * math.asin(math.sqrt(a))
+
+
 def _match_share(base, other, radius_m):
     """Share of baseline top-N hexagons that have an experiment top-N hexagon within radius_m."""
     if base.empty or other.empty:
         return float("nan")
-    la1, lo1 = np.radians(base["lat"].to_numpy())[:, None], np.radians(base["lon"].to_numpy())[:, None]
-    la2, lo2 = np.radians(other["lat"].to_numpy())[None, :], np.radians(other["lon"].to_numpy())[None, :]
-    a = np.sin((la2 - la1) / 2) ** 2 + np.cos(la1) * np.cos(la2) * np.sin((lo2 - lo1) / 2) ** 2
-    dist = 2 * 6371000 * np.arcsin(np.sqrt(a))
-    return float((dist.min(axis=1) <= radius_m).mean())
+    picks = list(zip(other["lat"], other["lon"]))
+    matched = sum(any(_haversine_m(la, lo, la2, lo2) <= radius_m for la2, lo2 in picks)
+                  for la, lo in zip(base["lat"], base["lon"]))
+    return matched / len(base)
 
 
 def _summary(name, con, base_top, radius):

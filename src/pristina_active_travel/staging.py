@@ -1,17 +1,20 @@
 """Step 2: clean the raw data, give everything an H3 cell, attach elevation, build the street graph.
 
-Python does the geometry (projection, centroids, DEM sampling, noding); the numbered
-sql/10_stg_*.sql files do the set-based cleaning inside DuckDB.
+Geopandas and shapely hold the geometry, pandas holds the elevation window, and the street graph is
+built with ordinary Python (a dictionary of nodes and a list of edges), so every calculation stays
+easy to read. The numbered sql/10_stg_*.sql files do the set-based cleaning inside DuckDB.
 """
+import bisect
+import itertools
+import math
+
 import h3
 import geopandas as gpd
-import numpy as np
 import pandas as pd
 import rasterio
 import shapely
 from pyproj import Transformer
 from rasterio.windows import Window
-from scipy.ndimage import map_coordinates, uniform_filter
 
 from .config import rpath
 from .geo import read_geoparquet
@@ -34,16 +37,28 @@ def load_boundary(cfg):
 
 # ----------------------------------------------------------------------------- DEM
 class Dem:
-    """A smoothed window of the elevation raster, sampled with bilinear interpolation."""
+    """A smoothed window of the elevation raster, sampled by bilinear interpolation."""
 
-    def __init__(self, arr, transform):
-        self.arr, self.transform = arr, transform
+    def __init__(self, grid, transform):
+        self.grid, self.transform = grid, transform          # grid: DataFrame, rows x columns of cells
 
     def sample(self, lon, lat):
+        """Elevation at each (lon, lat) point, interpolated between its four nearest cells."""
         t = self.transform
-        col = (np.asarray(lon) - t.c) / t.a - 0.5
-        row = (np.asarray(lat) - t.f) / t.e - 0.5
-        return map_coordinates(self.arr, [row, col], order=1, mode="nearest")
+        h, w = self.grid.shape
+        cells = self.grid.stack().to_dict()                  # (row, column) -> elevation
+        out = []
+        for x, y in zip(lon, lat):
+            col = (x - t.c) / t.a - 0.5
+            row = (y - t.f) / t.e - 0.5
+            c, r = math.floor(col), math.floor(row)
+            fc, fr = col - c, row - r
+            c0, c1 = min(max(c, 0), w - 1), min(max(c + 1, 0), w - 1)
+            r0, r1 = min(max(r, 0), h - 1), min(max(r + 1, 0), h - 1)
+            north = (1 - fc) * cells[(r0, c0)] + fc * cells[(r0, c1)]
+            south = (1 - fc) * cells[(r1, c0)] + fc * cells[(r1, c1)]
+            out.append((1 - fr) * north + fr * south)
+        return out
 
 
 def load_dem(cfg, bounds_ll, pad=0.01):
@@ -56,26 +71,37 @@ def load_dem(cfg, bounds_ll, pad=0.01):
         r0, r1 = sorted((max(0, r0), min(ds.height - 1, r1)))
         c0, c1 = sorted((max(0, c0), min(ds.width - 1, c1)))
         win = Window(c0, r0, c1 - c0 + 1, r1 - r0 + 1)
-        arr = ds.read(1, window=win).astype("float64")
+        arr = ds.read(1, window=win).astype("float64").tolist()
         transform = ds.window_transform(win)
-        if ds.nodata is not None:
-            arr[arr == ds.nodata] = np.nan
-    valid = np.isfinite(arr)
-    filled = np.where(valid, arr, 0.0)
-    num = uniform_filter(filled, size=size, mode="nearest")
-    den = uniform_filter(valid.astype("float64"), size=size, mode="nearest")
-    smooth = np.where(den > 0, num / np.maximum(den, 1e-9), np.nan)
+        nodata = ds.nodata
+    grid = pd.DataFrame(arr)
+    if nodata is not None:
+        grid = grid.mask(grid == nodata)
+    valid = grid.notna().astype(float)
+    filled = grid.fillna(0.0)
+    # mean over a size x size window, ignoring gaps: window sum of values / window count of valid cells.
+    # The two passes (rows, then columns) are separable, so this is O(n) in the cells instead of O(n*size^2).
+    def window_sum(frame):
+        return frame.rolling(size, center=True, min_periods=1).sum().T \
+                    .rolling(size, center=True, min_periods=1).sum().T
+
+    den = window_sum(valid)
+    smooth = window_sum(filled) / den.where(den > 0)
     # remaining gaps take the window mean so interpolation never returns NaN
-    smooth = np.where(np.isfinite(smooth), smooth, np.nanmean(smooth) if valid.any() else 0.0)
+    mean = smooth.stack().mean()
+    smooth = smooth.fillna(0.0 if pd.isna(mean) else float(mean))
     return Dem(smooth, transform)
 
 
 def smooth_profile(d, z, half_window):
     """Mean of z over +/- half_window metres along a street (d = cumulative distance)."""
-    cs = np.concatenate([[0.0], np.cumsum(z)])
-    lo = np.searchsorted(d, d - half_window, side="left")
-    hi = np.searchsorted(d, d + half_window, side="right")
-    return (cs[hi] - cs[lo]) / (hi - lo)
+    cum = [0.0] + list(itertools.accumulate(z))
+    out = []
+    for di in d:
+        lo = bisect.bisect_left(d, di - half_window)
+        hi = bisect.bisect_right(d, di + half_window)
+        out.append((cum[hi] - cum[lo]) / (hi - lo))
+    return out
 
 
 # ----------------------------------------------------------------------------- buildings
@@ -83,9 +109,12 @@ def era_building_score(cfg, footprint, btype, levels):
     """PROXY in [0, 1]: how likely a building belongs to older housing stock (assumption, not data)."""
     e = cfg["era"]
     small, large = e["small_footprint_m2"], e["large_footprint_m2"]
-    size = np.clip((large - footprint) / (large - small), 0, 1)
-    typ = btype.map(e["type_scores"]).fillna(e["default_type_score"]).to_numpy(dtype=float)
-    lv = np.where(np.isnan(levels), 0.35, np.where(levels >= 5, 1.0, np.where(levels >= 3, 0.5, 0.2)))
+    size = ((large - footprint) / (large - small)).clip(0, 1)
+    typ = btype.map(e["type_scores"]).fillna(e["default_type_score"]).astype(float)
+    lv = pd.Series(0.2, index=levels.index)
+    lv[levels >= 3] = 0.5
+    lv[levels >= 5] = 1.0
+    lv[levels.isna()] = 0.35
     w = e["weights"]
     return (w["size"] * size + w["type"] * typ + w["levels"] * lv) / (w["size"] + w["type"] + w["levels"])
 
@@ -94,25 +123,25 @@ def stage_buildings(cfg, con, geom_m):
     metric, res = cfg["study_area"]["crs_metric"], cfg["h3"]["resolution"]
     b = read_geoparquet(rpath(cfg, cfg["sources"]["buildings"]))
     n_raw = len(b)
-    b = b[b.geometry.notna() & ~b.geometry.is_empty]
+    b = b[b.geometry.notna() & ~b.geometry.is_empty].reset_index(drop=True)
     n_geom = len(b)
     bm = b.to_crs(metric)
     cent = bm.geometry.centroid
-    inside = cent.within(geom_m).to_numpy()
-    bm, cent, b = bm[inside], cent[inside], b[inside]
+    keep = cent.within(geom_m).tolist()
+    bm, cent, b = bm[keep].reset_index(drop=True), cent[keep].reset_index(drop=True), b[keep].reset_index(drop=True)
     cll = gpd.GeoSeries(cent.values, crs=metric).to_crs(4326)
-    lon, lat = cll.x.to_numpy(), cll.y.to_numpy()
-    levels = pd.to_numeric(b["levels"], errors="coerce").to_numpy(dtype=float)
-    levels = np.where((levels < 1) | (levels > cfg["buildings"]["max_levels"]), np.nan, np.round(levels))
-    btype = b["building"].astype(str).str.lower().reset_index(drop=True)
-    footprint = bm.geometry.area.to_numpy()
+    lon, lat = cll.x.tolist(), cll.y.tolist()
+    levels = pd.to_numeric(b["levels"], errors="coerce")
+    levels = levels.where((levels >= 1) & (levels <= cfg["buildings"]["max_levels"])).round()
+    btype = b["building"].astype(str).str.lower()
+    footprint = pd.Series(bm.geometry.area, index=b.index)
     pre = pd.DataFrame({
-        "building_id": b["osm_id"].astype(str).to_numpy(),
+        "building_id": b["osm_id"].astype(str),
         "hex_id": [h3.latlng_to_cell(la, lo, res) for la, lo in zip(lat, lon)],
         "lat": lat, "lon": lon,
         "footprint_m2": footprint,
         "levels_raw": levels,
-        "btype": btype.to_numpy(),
+        "btype": btype,
         "era_building_score": era_building_score(cfg, footprint, btype, levels),
     })
     write_df(con, "stg", "buildings_pre", pre)
@@ -153,10 +182,10 @@ def stage_places(cfg, con, buf_ll):
     text = (primary + " " + hier + " " + basic).str.lower()
     grp = text.map(lambda t: classify(t, groups))
     over = pd.DataFrame({
-        "place_id": pl["id"].astype(str).to_numpy(), "source": "overture", "grp": grp.to_numpy(),
-        "confidence": pl["confidence"].to_numpy(dtype=float) if "confidence" in pl else np.nan,
-        "lon": pl.geometry.x.to_numpy(), "lat": pl.geometry.y.to_numpy(),
-        "taxonomy_primary": primary.to_numpy(),
+        "place_id": pl["id"].astype(str), "source": "overture", "grp": grp,
+        "confidence": pl["confidence"].astype(float) if "confidence" in pl else float("nan"),
+        "lon": pl.geometry.x, "lat": pl.geometry.y,
+        "taxonomy_primary": primary,
     })
     parts = [over]
     poi_path = rpath(cfg, cfg["sources"]["osm_pois"])
@@ -167,9 +196,9 @@ def stage_places(cfg, con, buf_ll):
         poi = poi[poi.geometry.within(buf_ll)]
         n_osm = len(poi)
         parts.append(pd.DataFrame({
-            "place_id": ("osm:" + poi["osm_id"].astype(str)).to_numpy(), "source": "osm",
-            "grp": poi["kind"].to_numpy(), "confidence": np.nan,
-            "lon": poi.geometry.x.to_numpy(), "lat": poi.geometry.y.to_numpy(),
+            "place_id": "osm:" + poi["osm_id"].astype(str), "source": "osm",
+            "grp": poi["kind"], "confidence": float("nan"),
+            "lon": poi.geometry.x, "lat": poi.geometry.y,
             "taxonomy_primary": "osm",
         }))
     pre = pd.concat(parts, ignore_index=True)
@@ -188,7 +217,6 @@ def stage_roads(cfg, con, buf_ll, dem):
     r = read_geoparquet(rpath(cfg, cfg["sources"]["roads"]))
     n_raw = len(r)
     r = r[r.geometry.notna() & r.geometry.intersects(buf_ll)]
-    n_near = len(r)
     both = set(tr["walk"]["exclude"]) & set(tr["bike"]["exclude"])
     r = r[~r["highway"].isin(both)]
     r = r.explode(index_parts=False).reset_index(drop=True)
@@ -196,57 +224,78 @@ def stage_roads(cfg, con, buf_ll, dem):
     log_step(con, "stg", "road ways near municipality", n_raw, len(r),
              "outside the buffered boundary, or for neither walking nor cycling (motorways)")
 
-    coords, idx = shapely.get_coordinates(np.asarray(r.geometry.values, dtype=object), return_index=True)
-    lon, lat = coords[:, 0], coords[:, 1]
-    key = np.round(lon * 1e6).astype("int64") * 100_000_000 + np.round(lat * 1e6).astype("int64")
-    node_of_vertex, uniq = pd.factorize(key)
-    n_nodes = len(uniq)
+    # every vertex of every street, projected to metres and looked up in the elevation raster
+    coords, way_of_vertex = shapely.get_coordinates(r.geometry.values, return_index=True)
+    way_of_vertex = way_of_vertex.tolist()
+    lon, lat = coords[:, 0].tolist(), coords[:, 1].tolist()
     tf = Transformer.from_crs(4326, metric, always_xy=True)
     x, y = tf.transform(lon, lat)
-    x, y = np.asarray(x), np.asarray(y)
+    x, y = list(x), list(y)
     z = dem.sample(lon, lat)
+    highway_of_way = r["highway"].tolist()
 
-    # smooth elevation along each street so tiny edges do not create fake slopes
-    starts = np.r_[0, np.flatnonzero(idx[1:] != idx[:-1]) + 1]
-    ends = np.r_[starts[1:], len(idx)]
-    zs = np.empty_like(z)
+    # where each street's vertices start and end in those flat lists
+    starts = [i for i in range(len(way_of_vertex)) if i == 0 or way_of_vertex[i] != way_of_vertex[i - 1]]
+    ends = starts[1:] + [len(way_of_vertex)]
+
+    node_index, node_rows, edges = {}, [], []
+
+    def node_of(key, vx, vy, vz):
+        if key not in node_index:
+            node_index[key] = len(node_rows)
+            node_rows.append((key[0], key[1], vx, vy, vz))
+        return node_index[key]
+
+    candidates = 0
     for a, b in zip(starts, ends):
-        d = np.r_[0.0, np.cumsum(np.hypot(np.diff(x[a:b]), np.diff(y[a:b])))]
-        zs[a:b] = smooth_profile(d, z[a:b], t["profile_half_window_m"])
+        n = b - a
+        if n < 2:
+            continue
+        # smoothing elevation along the street over +/- profile_half_window_m keeps tiny edges from
+        # creating fake slopes
+        d = [0.0]
+        for i in range(a + 1, b):
+            d.append(d[-1] + math.hypot(x[i] - x[i - 1], y[i] - y[i - 1]))
+        zs = smooth_profile(d, z[a:b], t["profile_half_window_m"])
+        keys = [(round(lon[i], 6), round(lat[i], 6)) for i in range(a, b)]
+        way = way_of_vertex[a]
+        for i in range(n - 1):
+            candidates += 1
+            u = node_of(keys[i], x[a + i], y[a + i], z[a + i])
+            v = node_of(keys[i + 1], x[a + i + 1], y[a + i + 1], z[a + i + 1])
+            length = d[i + 1] - d[i]
+            if u == v or length <= 0:
+                continue
+            dz = zs[i + 1] - zs[i]
+            if length >= t["min_edge_m"] and not math.isnan(dz):
+                grade = max(-t["grade_cap"], min(t["grade_cap"], dz / length))
+            else:
+                grade = 0.0
+            edges.append((u, v, length, grade, highway_of_way[way]))
 
-    same = idx[1:] == idx[:-1]
-    u, v = node_of_vertex[:-1][same], node_of_vertex[1:][same]
-    way = idx[:-1][same]
-    length = np.hypot(np.diff(x), np.diff(y))[same]
-    dz = np.diff(zs)[same]
-    keep = (u != v) & (length > 0)
-    u, v, way, length, dz = u[keep], v[keep], way[keep], length[keep], dz[keep]
-    grade = np.where(length >= t["min_edge_m"], np.clip(dz / length, -t["grade_cap"], t["grade_cap"]), 0.0)
-    grade = np.nan_to_num(grade)
-    highway = r["highway"].to_numpy()[way]
+    n_nodes = len(node_rows)
+    degree, grade_sum, grade_count, grade_max = [0] * n_nodes, [0.0] * n_nodes, [0] * n_nodes, [0.0] * n_nodes
+    for u, v in {(min(u, v), max(u, v)) for u, v, *_ in edges}:
+        degree[u] += 1
+        degree[v] += 1
+    for u, v, _, grade, _ in edges:
+        for node in (u, v):
+            grade_sum[node] += abs(grade)
+            grade_count[node] += 1
+            grade_max[node] = max(grade_max[node], abs(grade))
 
-    lon_n, lat_n, x_n, y_n, z_n = (np.empty(n_nodes) for _ in range(5))
-    lon_n[node_of_vertex], lat_n[node_of_vertex] = lon, lat
-    x_n[node_of_vertex], y_n[node_of_vertex], z_n[node_of_vertex] = x, y, z
-    pairs = np.unique(np.sort(np.c_[u, v], axis=1), axis=0)
-    degree = np.bincount(pairs.ravel(), minlength=n_nodes)
-    ag = np.abs(grade)
-    cnt = np.bincount(u, minlength=n_nodes) + np.bincount(v, minlength=n_nodes)
-    mean_abs = (np.bincount(u, weights=ag, minlength=n_nodes) + np.bincount(v, weights=ag, minlength=n_nodes)) / np.maximum(cnt, 1)
-    max_abs = np.zeros(n_nodes)
-    np.maximum.at(max_abs, u, ag)       # steepest street touching each node
-    np.maximum.at(max_abs, v, ag)
-
+    lon_n, lat_n, x_n, y_n, z_n = ([row[i] for row in node_rows] for i in range(5))
     nodes = pd.DataFrame({
-        "node_id": np.arange(n_nodes), "lon": lon_n, "lat": lat_n, "x": x_n, "y": y_n, "elev_m": z_n,
+        "node_id": range(n_nodes), "lon": lon_n, "lat": lat_n, "x": x_n, "y": y_n, "elev_m": z_n,
         "hex_id": [h3.latlng_to_cell(la, lo, res) for la, lo in zip(lat_n, lon_n)],
-        "degree": degree, "mean_abs_grade": mean_abs, "max_abs_grade": max_abs,
+        "degree": degree,
+        "mean_abs_grade": [grade_sum[i] / max(grade_count[i], 1) for i in range(n_nodes)],
+        "max_abs_grade": grade_max,
     })
-    edges = pd.DataFrame({"u": u, "v": v, "length_m": length, "grade": grade, "highway": highway, "way_idx": way})
+    edge_df = pd.DataFrame(edges, columns=["u", "v", "length_m", "grade", "highway"])
     write_df(con, "stg", "road_nodes", nodes)
-    write_df(con, "stg", "road_edges", edges)
-    log_step(con, "stg", "road segments built", len(u) + int((~keep).sum()), len(u),
-             "zero-length or self-loop segments")
+    write_df(con, "stg", "road_edges", edge_df)
+    log_step(con, "stg", "road segments built", candidates, len(edge_df), "zero-length or self-loop segments")
 
 
 # ----------------------------------------------------------------------------- hexagons
@@ -254,14 +303,14 @@ def stage_hexes(cfg, con, dem):
     res = cfg["h3"]["resolution"]
     parent_res = max(res - int(cfg["h3"]["parent_drop"]), 0)
     ids = [r[0] for r in con.execute("SELECT DISTINCT hex_id FROM stg.buildings").fetchall()]
-    ll = np.array([h3.cell_to_latlng(h) for h in ids]) if ids else np.empty((0, 2))
+    centres = [h3.cell_to_latlng(h) for h in ids]
     df = pd.DataFrame({
         "hex_id": ids,
-        "lat": ll[:, 0] if len(ids) else [], "lon": ll[:, 1] if len(ids) else [],
+        "lat": [p[0] for p in centres], "lon": [p[1] for p in centres],
         "area_km2": [h3.cell_area(h, unit="km^2") for h in ids],
         "parent_hex": [h3.cell_to_parent(h, parent_res) for h in ids],
     })
-    df["elev_m"] = dem.sample(df["lon"].to_numpy(), df["lat"].to_numpy()) if len(df) else []
+    df["elev_m"] = dem.sample(df["lon"].tolist(), df["lat"].tolist()) if len(df) else []
     write_df(con, "stg", "hexes", df)
 
 

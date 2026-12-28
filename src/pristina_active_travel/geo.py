@@ -9,5 +9,5 @@ def read_geoparquet(path):
         return gpd.read_parquet(path)
     except Exception:
         df = pq.read_table(path).to_pandas()
-        geom = shapely.from_wkb(df["geometry"].to_numpy())
+        geom = shapely.from_wkb(df["geometry"])
         return gpd.GeoDataFrame(df.drop(columns="geometry"), geometry=geom, crs=4326)   # Overture data is CRS84 = lon/lat

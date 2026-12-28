@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
 from pristina_active_travel import experiments, extract, features, maps, modeling, scoring, staging, validate  # noqa: E402
 from pristina_active_travel.config import load_config  # noqa: E402
-from pristina_active_travel.db import connect, reset_log  # noqa: E402
+from pristina_active_travel.db import connect, log_timing, reset_log  # noqa: E402
 
 STEPS = ["extract", "staging", "features", "scoring", "modeling", "maps", "validate"]
 
@@ -36,7 +36,9 @@ def run_step(name, cfg, con, force):
         maps.build_maps(cfg, con)
     elif name == "validate":
         validate.run(cfg, con)
-    print(f"-- {name} done in {time.time() - t0:.1f}s\n")
+    seconds = time.time() - t0
+    log_timing(con, name, seconds)
+    print(f"-- {name} done in {seconds:.1f}s\n")
 
 
 def main():

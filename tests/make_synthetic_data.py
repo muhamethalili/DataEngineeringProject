@@ -3,11 +3,12 @@ tested without the real downloads. Run by tests/test_pipeline.py; can also be ru
 
     uv run python tests/make_synthetic_data.py some/empty/folder
 """
+import random
 import sys
 from pathlib import Path
 
 import geopandas as gpd
-import numpy as np
+import pandas as pd
 import rasterio
 from rasterio.transform import from_origin
 from shapely.geometry import Point, box
@@ -21,7 +22,7 @@ def make(root):
     root = Path(root)
     raw = root / "data" / "raw"
     raw.mkdir(parents=True, exist_ok=True)
-    rng = np.random.default_rng(7)
+    rng = random.Random(7)
 
     # ---- OSM xml
     nid = [0]
@@ -30,7 +31,7 @@ def make(root):
     def node(lat, lon, tags=None):
         # tiny jitter: a perfect grid compresses 30:1 in a .pbf, which GDAL's reader rejects (real data does not)
         nid[0] += 1
-        nodes.append((nid[0], lat + rng.normal(0, 3e-6), lon + rng.normal(0, 3e-6), tags or {}))
+        nodes.append((nid[0], lat + rng.gauss(0, 3e-6), lon + rng.gauss(0, 3e-6), tags or {}))
         return nid[0]
 
     grid = [[node(LAT0 + i * DLAT, LON0 + j * DLON) for j in range(N + 1)] for i in range(N + 1)]
@@ -53,7 +54,7 @@ def make(root):
                 c = [node(la, lo), node(la, lo + 0.00018), node(la + 0.00015, lo + 0.00018), node(la + 0.00015, lo)]
                 tags = {"building": "apartments" if (i + j + k) % 7 == 0 else "yes"}
                 if rng.random() < 0.7:
-                    tags["building:levels"] = str(int(rng.integers(1, 7)))
+                    tags["building:levels"] = str(rng.randint(1, 6))
                 if (i, j) == school_block and k == 0:
                     tags["amenity"] = "school"
                 way(c + [c[0]], tags)
@@ -76,13 +77,15 @@ def make(root):
 
     # ---- DEM: gentle slope south, steeper north of lat 42.658
     res = 0.000277778
-    lons = np.arange(21.10, 21.22, res) + res / 2
-    lats = np.arange(42.70, 42.62, -res) - res / 2
-    LON, LAT = np.meshgrid(lons, lats)
-    z = 550 + 3000 * (LAT - 42.65) + 8000 * np.maximum(LAT - 42.658, 0) + rng.normal(0, 0.5, LAT.shape)
-    with rasterio.open(raw / "dem.tif", "w", driver="GTiff", height=z.shape[0], width=z.shape[1], count=1,
+    lons = [21.10 + k * res + res / 2 for k in range(432)]
+    lats = [42.70 - k * res - res / 2 for k in range(288)]
+    grid_z = [
+        [550 + 3000 * (lat - 42.65) + 8000 * max(lat - 42.658, 0) + rng.gauss(0, 0.5) for _ in lons]
+        for lat in lats
+    ]
+    with rasterio.open(raw / "dem.tif", "w", driver="GTiff", height=len(lats), width=len(lons), count=1,
                        dtype="float32", crs="EPSG:4326", transform=from_origin(21.10, 42.70, res, res), nodata=-32768) as ds:
-        ds.write(z.astype("float32"), 1)
+        ds.write(pd.DataFrame(grid_z, dtype="float32").to_numpy(), 1)   # rasterio needs an array buffer
 
     # ---- Overture-like places
     def place(i, lat, lon, conf, primary, hier):

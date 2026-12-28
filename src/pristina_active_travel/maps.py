@@ -1,6 +1,7 @@
 """Four maps (walkability, typology, school access, terrain) as pydeck H3 layers.
 Used by the pipeline (HTML files in build/maps) and by the Streamlit app. Reads results only."""
-import numpy as np
+import math
+
 import pandas as pd
 import pydeck as pdk
 
@@ -19,7 +20,7 @@ TYPE_LABELS = {
     "infill_connect": "Infill and connect",
 }
 GRAY = [200, 200, 200]
-STOPS = np.array([[215, 48, 39], [254, 224, 139], [26, 152, 80]], dtype=float)   # red, yellow, green
+STOPS = [(215, 48, 39), (254, 224, 139), (26, 152, 80)]   # red, yellow, green
 
 MAPS = {
     "walkability": "Walkability score (0 = poor, 100 = good)",
@@ -31,16 +32,15 @@ MAPS = {
 
 def ramp(t):
     """t in [0, 1] -> RGB, 0 = red, 1 = green. NaN -> gray."""
-    t = np.asarray(t, dtype=float)
     out = []
     for v in t:
-        if not np.isfinite(v):
+        if v is None or pd.isna(v) or not math.isfinite(float(v)):
             out.append(GRAY)
             continue
-        v = min(max(v, 0.0), 1.0) * 2
+        v = min(max(float(v), 0.0), 1.0) * 2
         i = min(int(v), 1)
-        c = STOPS[i] + (v - i) * (STOPS[i + 1] - STOPS[i])
-        out.append([int(c[0]), int(c[1]), int(c[2])])
+        c = [STOPS[i][j] + (v - i) * (STOPS[i + 1][j] - STOPS[i][j]) for j in range(3)]
+        out.append([int(x) for x in c])
     return out
 
 

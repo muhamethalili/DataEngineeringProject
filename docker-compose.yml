@@ -1,0 +1,16 @@
+services:
+  dashboard:
+    build: .
+    ports:
+      - "8501:8501"
+    # Real data: run `uv run python run_pipeline.py all` on the host first, then mount the build folder:
+    #   volumes:
+    #     - ./build:/app/build
+
+  api:
+    build: .
+    command: uvicorn api:app --host 0.0.0.0 --port 8000
+    environment:
+      PRISTINA_API_KEY: ${PRISTINA_API_KEY}
+    ports:
+      - "8000:8000"
